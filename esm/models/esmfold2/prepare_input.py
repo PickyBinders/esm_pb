@@ -10,6 +10,7 @@ import math
 import warnings
 from collections import defaultdict
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -1463,18 +1464,209 @@ def build_feature_tensors(
 
 
 # =============================================================================
+# Template coordinates for score-only inference
+# =============================================================================
+
+PROTEIN_BACKBONE_ATOMS = frozenset({"N", "CA", "C", "O"})
+
+
+def _parse_pdb_atom_records(pdb_path: str | Path) -> list[dict]:
+    """Parse ATOM/HETATM records from a PDB file."""
+    records: list[dict] = []
+    with open(pdb_path) as fh:
+        for line in fh:
+            if not (line.startswith("ATOM") or line.startswith("HETATM")):
+                continue
+            chain_id = line[21].strip() or "A"
+            records.append(
+                {
+                    "chain_id": chain_id,
+                    "resnum": int(line[22:26]),
+                    "atom_name": line[12:16].strip(),
+                    "coords": np.array(
+                        [
+                            float(line[30:38]),
+                            float(line[38:46]),
+                            float(line[46:54]),
+                        ],
+                        dtype=np.float64,
+                    ),
+                }
+            )
+    return records
+
+
+def _atom_template_lookup(
+    chains: list[ChainInfo],
+    tokens: list[TokenInfo],
+    atoms: list[AtomInfo],
+) -> tuple[dict[tuple[int, int, str], int], dict[str, int]]:
+    token_lookup = {t.token_index: t for t in tokens}
+    atom_key_to_index: dict[tuple[int, int, str], int] = {}
+    for atom in atoms:
+        if atom.atom_index < 0 or not atom.is_valid:
+            continue
+        token = token_lookup.get(atom.token_index)
+        if token is None:
+            continue
+        atom_key_to_index[(token.asym_id, token.residue_index, atom.name)] = (
+            atom.atom_index
+        )
+
+    if len(chains) == 1:
+        default_asym = chains[0].asym_id
+        chain_id_to_asym: dict[str, int] = defaultdict(lambda: default_asym)
+    else:
+        chain_id_to_asym = defaultdict(
+            int, {c.chain_id: c.asym_id for c in chains}
+        )
+    return atom_key_to_index, chain_id_to_asym
+
+
+def _fill_atoms_from_template_array(
+    atoms: list[AtomInfo],
+    coords: np.ndarray,
+) -> int:
+    if coords.shape != (len(atoms), 3):
+        raise ValueError(
+            f"template coords shape {coords.shape} does not match {len(atoms)} atoms"
+        )
+    n_mapped = 0
+    for i, atom in enumerate(atoms):
+        if not atom.is_valid or not np.any(coords[i] != 0):
+            continue
+        atom.pos = coords[i].astype(np.float32, copy=True)
+        n_mapped += 1
+    return n_mapped
+
+
+def apply_pdb_template_to_atoms(
+    pdb_path: str | Path,
+    chains: list[ChainInfo],
+    tokens: list[TokenInfo],
+    atoms: list[AtomInfo],
+    *,
+    backbone_only: bool = True,
+) -> None:
+    """Fill ``AtomInfo.pos`` from a PDB before :func:`build_feature_tensors`.
+
+    By default only backbone atoms (N, CA, C, O) are transferred, matching the
+    AF3Score Rosetta-decoy benchmark setup. Unresolved sidechains are masked and
+    CA is used as the distogram representative in :func:`prepare_esmfold2_input`.
+    """
+    n_atoms = len(atoms)
+    if n_atoms == 0:
+        return
+
+    atom_key_to_index, chain_id_to_asym = _atom_template_lookup(
+        chains, tokens, atoms
+    )
+    records = _parse_pdb_atom_records(pdb_path)
+    if not records:
+        raise ValueError(f"No ATOM/HETATM records found in {pdb_path}")
+
+    min_resnum: dict[str, int] = {}
+    for rec in records:
+        cid = rec["chain_id"]
+        min_resnum[cid] = min(min_resnum.get(cid, rec["resnum"]), rec["resnum"])
+
+    coords = np.zeros((n_atoms, 3), dtype=np.float64)
+    allowed_atoms = PROTEIN_BACKBONE_ATOMS if backbone_only else None
+    n_mapped = 0
+    for rec in records:
+        atom_name = rec["atom_name"]
+        if allowed_atoms is not None and atom_name not in allowed_atoms:
+            continue
+        asym_id = chain_id_to_asym[rec["chain_id"]]
+        residue_index = rec["resnum"] - min_resnum[rec["chain_id"]]
+        atom_idx = atom_key_to_index.get((asym_id, residue_index, atom_name))
+        if atom_idx is None:
+            continue
+        coords[atom_idx] = rec["coords"]
+        n_mapped += 1
+
+    if n_mapped == 0:
+        raise ValueError(
+            f"Could not map any atoms from {pdb_path} onto the prepared input "
+            f"(backbone_only={backbone_only}). Check sequence/chain/residue numbering."
+        )
+    _fill_atoms_from_template_array(atoms, coords)
+
+
+def _apply_backbone_only_score_adjustments(
+    features: dict[str, torch.Tensor],
+    tokens: list[TokenInfo],
+    atoms: list[AtomInfo],
+) -> None:
+    """Tune features for AF3Score-style backbone-only template scoring.
+
+    Backbone PDB mapping leaves sidechains at (0, 0, 0). Without adjustment they
+    still contribute to pLDDT means, and the default distogram representative
+    atom (CB) sits at the origin for non-GLY residues, which collapses pTM.
+    """
+    is_resolved = features["is_resolved"].bool()
+    features["atom_attention_mask"] = (
+        features["atom_attention_mask"].bool() & is_resolved
+    )
+
+    token_atoms: dict[int, dict[str, int]] = defaultdict(dict)
+    for atom in atoms:
+        if atom.is_valid:
+            token_atoms[atom.token_index][atom.name] = atom.atom_index
+
+    distogram_atom_idx = features["distogram_atom_idx"].clone()
+    for t in tokens:
+        if t.mol_type != MOL_TYPE_PROTEIN:
+            continue
+        ad = token_atoms.get(t.token_index, {})
+        if "CA" in ad:
+            distogram_atom_idx[t.token_index] = ad["CA"]
+    features["distogram_atom_idx"] = distogram_atom_idx
+
+
+def apply_template_array_to_atoms(
+    atoms: list[AtomInfo],
+    template_coords: np.ndarray,
+) -> None:
+    """Fill ``AtomInfo.pos`` from a pre-aligned ``[A, 3]`` coordinate array."""
+    coords = np.asarray(template_coords, dtype=np.float64)
+    if coords.ndim == 3:
+        if coords.shape[0] != 1:
+            raise ValueError("batched template_coords are not supported here")
+        coords = coords[0]
+    n_real = len(atoms)
+    if coords.shape[0] > n_real:
+        # Model outputs are padded to the next multiple of 32 in
+        # build_feature_tensors; ignore trailing padding slots here.
+        coords = coords[:n_real]
+    n_mapped = _fill_atoms_from_template_array(atoms, coords)
+    if n_mapped == 0:
+        raise ValueError("template_coords did not map onto any valid atoms")
+
+
+# =============================================================================
 # Top-level entry point
 # =============================================================================
 
 
 def prepare_esmfold2_input(
-    input: StructurePredictionInput, seed: int | None = None
+    input: StructurePredictionInput,
+    seed: int | None = None,
+    *,
+    template_pdb: str | Path | None = None,
+    template_coords: np.ndarray | None = None,
+    backbone_only: bool = True,
 ) -> tuple[dict[str, torch.Tensor], list[ChainInfo]]:
     """Prepare ESMFold2 model inputs from StructurePredictionInput.
 
     Args:
         input: The structure prediction input (sequences, conditioning, etc.)
         seed: Random seed for SMILES conformer generation and augmentation.
+        template_pdb: Optional PDB whose coordinates fill ``AtomInfo.pos`` before
+            featurization (produces centered ``gt_coords``).
+        template_coords: Optional pre-aligned ``[A, 3]`` coordinates (alternative
+            to ``template_pdb``).
+        backbone_only: When reading ``template_pdb``, map only N/CA/C/O.
 
     Returns:
         Tuple of (feature_dict, chain_infos) where feature_dict contains
@@ -1482,5 +1674,13 @@ def prepare_esmfold2_input(
         metadata for output processing.
     """
     chains, tokens, atoms = build_chains_from_input(input, seed)
+    if template_pdb is not None:
+        apply_pdb_template_to_atoms(
+            template_pdb, chains, tokens, atoms, backbone_only=backbone_only
+        )
+    elif template_coords is not None:
+        apply_template_array_to_atoms(atoms, template_coords)
     features = build_feature_tensors(chains, tokens, atoms, input)
+    if template_pdb is not None and backbone_only:
+        _apply_backbone_only_score_adjustments(features, tokens, atoms)
     return features, chains

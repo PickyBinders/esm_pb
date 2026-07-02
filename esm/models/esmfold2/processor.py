@@ -17,6 +17,26 @@ from esm.models.esmfold2.types import (
 )
 from esm.utils.structure.molecular_complex import MolecularComplexResult
 
+# ``gt_coords`` is already ``[1, A, 3]`` from :func:`build_feature_tensors`.
+_PREBATCHED_FEATURE_KEYS = frozenset({"gt_coords"})
+
+
+def _batch_features_for_model(
+    features: dict[str, Any],
+    device: torch.device | str | None = None,
+) -> dict[str, Any]:
+    batched: dict[str, Any] = {}
+    for key, value in features.items():
+        if not isinstance(value, torch.Tensor):
+            batched[key] = value
+            continue
+        if key in _PREBATCHED_FEATURE_KEYS:
+            batched[key] = value.to(device) if device is not None else value
+        else:
+            tensor = value[None]
+            batched[key] = tensor.to(device) if device is not None else tensor
+    return batched
+
 
 @contextmanager
 def _seed_context(seed: int | None):
@@ -217,12 +237,7 @@ class ESMFold2InputBuilder:
             features, chain_infos = prepare_esmfold2_input(
                 structure_prediction_input, seed=seed
             )
-            features = {
-                k: (v[None].to(device) if device is not None else v[None])
-                if isinstance(v, torch.Tensor)
-                else v
-                for k, v in features.items()
-            }
+            features = _batch_features_for_model(features, device=device)
 
         return features, chain_infos
 
@@ -415,6 +430,93 @@ class ESMFold2InputBuilder:
             features,
             chain_infos,
             num_diffusion_samples=num_diffusion_samples,
+            complex_id=complex_id,
+        )
+
+    def score(
+        self,
+        model: Any,
+        input: StructurePredictionInput,
+        template: str | Path | torch.Tensor | np.ndarray,
+        *,
+        use_trunk_z: bool = False,
+        backbone_only: bool = True,
+        num_loops: int = 3,
+        seed: int | None = None,
+        lm_mask_pct: float | None = None,
+        msa_max_depth: int | None = 1024,
+        msa_column_mask_rate: float = 0.1,
+        complex_id: str = "score",
+    ) -> MolecularComplexResult:
+        """Score a template structure with the confidence head (no diffusion).
+
+        Parameters
+        ----------
+        model : ESMFold2Model
+            The folding model. Must already be on the target device and in eval mode.
+        input : StructurePredictionInput
+            User-facing input specification (sequence must match the template).
+        template : path or array
+            PDB path, or pre-aligned ``[A, 3]`` / ``[1, A, 3]`` coordinates.
+        use_trunk_z : bool
+            ``False`` (minimal): embedder + confidence only. ``True`` (trunk):
+            also run the pair trunk before confidence.
+        backbone_only : bool
+            When ``template`` is a PDB path, map only N/CA/C/O atoms.
+        num_loops : int
+            Trunk recycling loops when ``use_trunk_z=True``.
+        seed : int, optional
+            Seeds input preparation (SMILES conformer generation, etc.).
+        lm_mask_pct : float, optional
+            Overrides LM masking fraction when not None.
+        msa_max_depth : int, optional
+            Maximum MSA rows per trunk loop when an MSA is present.
+        msa_column_mask_rate : float
+            MSA column mask rate shared across trunk loops.
+        complex_id : str
+            Identifier assigned to the scored MolecularComplex.
+
+        Returns
+        -------
+        MolecularComplexResult
+            Confidence metrics and the template coordinates as the complex.
+        """
+        structure_prediction_input = clean_esmfold2_input(input)
+        template_pdb = template if isinstance(template, (str, Path)) else None
+        template_coords = None if template_pdb is not None else np.asarray(template)
+
+        with _seed_context(seed) if seed is not None else nullcontext():
+            features, chain_infos = prepare_esmfold2_input(
+                structure_prediction_input,
+                seed=seed,
+                template_pdb=template_pdb,
+                template_coords=template_coords,
+                backbone_only=backbone_only,
+            )
+        features = _batch_features_for_model(features, device=model.device)
+
+        score_kwargs: dict[str, Any] = {
+            "use_trunk_z": use_trunk_z,
+            "num_loops": num_loops,
+            "msa_max_depth": msa_max_depth,
+            "msa_column_mask_rate": msa_column_mask_rate,
+            "msa_subsample_at_inference": msa_max_depth is not None,
+        }
+        if lm_mask_pct is not None:
+            score_kwargs["lm_mask_pct"] = lm_mask_pct
+
+        with torch.no_grad():
+            output = model.score(
+                **features,
+                template_atom_coords=features["gt_coords"],
+                **score_kwargs,
+            )
+
+        return self.decode(
+            output,
+            features,
+            chain_infos,
+            num_diffusion_samples=1,
             complex_id=complex_id,
         )
 
